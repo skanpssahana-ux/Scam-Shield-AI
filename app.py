@@ -1,6 +1,7 @@
 import os
 import re
 import sqlite3
+from datetime import datetime
 import joblib
 import pandas as pd
 import streamlit as st
@@ -14,7 +15,7 @@ DB_PATH = "scam_shield.db"
 
 st.set_page_config(page_title="Scam Shield AI", page_icon="🛡️", layout="centered")
 st.title("🛡️ Scam Shield AI")
-st.caption("Hybrid ML message risk check + SQLite phone report lookup")
+st.caption("Hybrid ML + Deep URL & Thanglish Scam Check + Live Analytics Dashboard")
 
 
 def init_db():
@@ -27,9 +28,20 @@ def init_db():
             scam_type TEXT DEFAULT 'User Reported'
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS check_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT,
+            message_preview TEXT,
+            risk_score REAL,
+            risk_level TEXT,
+            signals TEXT
+        )
+    """)
     demo_rows = [
         ("+919000000001", 45, "Fake KYC / Bank"),
-        ("+919000000002", 3, "Promotional Spam"),
+        ("+919000000002", 18, "UPI Fraud"),
+        ("+919000000003", 5, "Promotional Spam"),
     ]
     cur.executemany(
         "INSERT OR IGNORE INTO phone_reports (phone, report_count, scam_type) VALUES (?, ?, ?)",
@@ -46,52 +58,90 @@ def normalize_phone(raw: str) -> str:
     return digits
 
 
-def rule_risk_score(text: str) -> tuple[float, list[str]]:
+def deep_url_and_rule_score(text: str) -> tuple[float, list[str]]:
     lower = text.lower()
     reasons = []
     score = 0.0
 
-    keywords = ["otp", "kyc", "urgent", "blocked", "verify", "lottery", "prize", "click", "refund", "amount", "bank"]
+    # English + Thanglish / Indian UPI scam keywords
+    keywords = [
+        "otp", "kyc", "urgent", "blocked", "verify", "lottery", "prize",
+        "click", "refund", "amount", "bank", "upi", "pin", "claim", "winner",
+        "pan", "suspend", "free", "podunga", "varum", "aagidum", "anupunga",
+    ]
     hits = [k for k in keywords if k in lower]
     if hits:
-        score += min(0.5, 0.15 * len(hits))
+        score += min(0.5, 0.12 * len(hits))
         reasons.append(f"Suspicious words: {', '.join(hits)}")
 
-    if re.search(r"(https?://|bit\.ly|tinyurl|t\.co|goo\.gl)", lower):
-        score += 0.35
-        reasons.append("Contains link / shortened URL")
+    # Extract URLs for deeper inspection
+    urls = re.findall(r"(https?://\S+|bit\.ly/\S+|tinyurl\.com/\S+|t\.co/\S+|goo\.gl/\S+)", lower)
+    if urls:
+        score += 0.25
+        reasons.append("Contains external link")
+        for u in urls:
+            if u.startswith("http://"):
+                score += 0.15
+                reasons.append("Unencrypted http:// link")
+            if any(s in u for s in ["bit.ly", "tinyurl", "t.co", "goo.gl"]):
+                score += 0.20
+                reasons.append("Shortened URL (hides real destination)")
+            if "@" in u:
+                score += 0.20
+                reasons.append("Suspicious '@' symbol inside URL")
+            if re.search(r"https?://\d+\.\d+\.\d+\.\d+", u):
+                score += 0.25
+                reasons.append("Raw IP address used in URL")
+            if len(u) > 60:
+                score += 0.10
+                reasons.append("Unusually long URL")
 
-    if "http://" in lower:
-        score += 0.15
-        reasons.append("Unencrypted http:// link")
+    return min(score, 1.0), list(dict.fromkeys(reasons))
 
-    return min(score, 1.0), reasons
+
+def log_check(message: str, risk_score: float, risk_level: str, signals: list[str]):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    preview = (message[:60] + "...") if len(message) > 60 else message
+    cur.execute(
+        "INSERT INTO check_history (timestamp, message_preview, risk_score, risk_level, signals) VALUES (?, ?, ?, ?, ?)",
+        (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            preview,
+            round(risk_score, 1),
+            risk_level,
+            ", ".join(signals) if signals else "None",
+        ),
+    )
+    conn.commit()
+    conn.close()
 
 
 @st.cache_resource
 def load_or_train_model():
-    # 1. If pre-trained model exists, load it
     if os.path.exists(MODEL_PATH):
         return joblib.load(MODEL_PATH)
 
-    # 2. If data/spam.csv exists, train automatically
     if os.path.exists(DATA_PATH):
         df = pd.read_csv(DATA_PATH, encoding="latin-1")[["v1", "v2"]].dropna()
         df.columns = ["label", "text"]
         df["target"] = df["label"].map({"ham": 0, "spam": 1})
     else:
-        # 3. Built-in fallback sample data so the app ALWAYS works immediately
         samples = [
             ("Congratulations! You won a free prize. Click here to claim urgent", 1),
             ("Your bank account is blocked. Share OTP to update KYC immediately", 1),
             ("Win lottery cash reward now call this number", 1),
             ("URGENT refund pending verify your UPI link http://bit.ly/fake", 1),
             ("Free gift voucher click the link now", 1),
+            ("UPI pin podunga refund varum urgent", 1),
+            ("Unga bank KYC block aagidum link click panni verify pannunga", 1),
+            ("Part time job earn 5000 daily send message on WhatsApp", 1),
             ("Hey are we meeting for lunch today?", 0),
             ("Can you send me the project notes before 5pm?", 0),
             ("I will call you back in 10 minutes", 0),
             ("Hi mom reached home safely", 0),
             ("Okay sounds good see you tomorrow", 0),
+            ("Dinner plan cancel aagiducha? Call pannu", 0),
         ]
         df = pd.DataFrame(samples, columns=["text", "target"])
 
@@ -109,63 +159,39 @@ def load_or_train_model():
 init_db()
 model = load_or_train_model()
 
-tab1, tab2 = st.tabs(["📩 Check Message", "📞 Check Phone Number"])
+tab1, tab2, tab3 = st.tabs(["📩 Check Message", "📞 Check Phone Number", "📊 Analytics Dashboard"])
 
 with tab1:
-    msg = st.text_area("Paste SMS / WhatsApp / Email text", height=130)
+    st.subheader("Message & URL Risk Analyzer")
+    msg = st.text_area("Paste SMS / WhatsApp / Email / Thanglish message", height=130)
     if st.button("Analyze Message", type="primary"):
         if not msg.strip():
             st.warning("Konjam text paste pannunga.")
         else:
             ml_prob = float(model.predict_proba([msg])[0][1])
-            rule_prob, reasons = rule_risk_score(msg)
-            hybrid_score = (0.7 * ml_prob) + (0.3 * rule_prob)
+            rule_prob, reasons = deep_url_and_rule_score(msg)
+            hybrid_score = (0.6 * ml_prob) + (0.4 * rule_prob)
             pct = round(hybrid_score * 100, 1)
 
-            st.metric("Hybrid Scam Risk", f"{pct}%")
             if pct >= 70:
-                st.error("High Scam Risk — link click pannatha / OTP share pannatha.")
+                level = "High Risk"
+                st.metric("Hybrid Scam Risk", f"{pct}%")
+                st.error("High Scam Risk — link click pannatha / OTP or UPI PIN share pannatha.")
             elif pct >= 40:
+                level = "Suspicious"
+                st.metric("Hybrid Scam Risk", f"{pct}%")
                 st.warning("Suspicious — sender-a verify pannunga.")
             else:
+                level = "Safe"
+                st.metric("Hybrid Scam Risk", f"{pct}%")
                 st.success("Looks Safe (Low Risk)")
 
             if reasons:
-                st.write("**Signals:**", ", ".join(reasons))
+                st.write("**Detected Signals:**", ", ".join(reasons))
+
+            log_check(msg, pct, level, reasons)
 
 with tab2:
-    raw_phone = st.text_input("Enter phone number (demo/test format like +919000000001)")
-    scam_type = st.selectbox("Report category (if reporting)", ["Fake KYC / Bank", "UPI Fraud", "Job Scam", "Spam"])
-
-    col1, col2 = st.columns(2)
-    phone = normalize_phone(raw_phone)
-
-    if col1.button("Lookup Number", type="primary") and phone:
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute("SELECT report_count, scam_type FROM phone_reports WHERE phone = ?", (phone,))
-        row = cur.fetchone()
-        conn.close()
-
-        if row is None:
-            st.info(f"`{phone}` — No scam reports in local DB (new/unknown number; stay cautious).")
-        else:
-            count, category = row
-            if count >= 20:
-                st.error(f"`{phone}` — High Risk ({count} reports, {category})")
-            else:
-                st.warning(f"`{phone}` — Caution ({count} reports, {category})")
-
-    if col2.button("Report as Scam") and phone:
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO phone_reports (phone, report_count, scam_type)
-            VALUES (?, 1, ?)
-            ON CONFLICT(phone) DO UPDATE SET
-                report_count = report_count + 1,
-                scam_type = excluded.scam_type
-        """, (phone, scam_type))
-        conn.commit()
-        conn.close()
-        st.success(f"`{phone}` report count updated in SQLite!")
+    st.subheader("Phone Number Reputation Lookup")
+    raw_phone = st.text_input("Enter phone number (demo format: +919000000001)")
+    scam_type =
