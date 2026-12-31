@@ -63,7 +63,6 @@ def deep_url_and_rule_score(text: str) -> tuple[float, list[str]]:
     reasons = []
     score = 0.0
 
-    # English + Thanglish / Indian UPI scam keywords
     keywords = [
         "otp", "kyc", "urgent", "blocked", "verify", "lottery", "prize",
         "click", "refund", "amount", "bank", "upi", "pin", "claim", "winner",
@@ -74,7 +73,6 @@ def deep_url_and_rule_score(text: str) -> tuple[float, list[str]]:
         score += min(0.5, 0.12 * len(hits))
         reasons.append(f"Suspicious words: {', '.join(hits)}")
 
-    # Extract URLs for deeper inspection
     urls = re.findall(r"(https?://\S+|bit\.ly/\S+|tinyurl\.com/\S+|t\.co/\S+|goo\.gl/\S+)", lower)
     if urls:
         score += 0.25
@@ -194,4 +192,61 @@ with tab1:
 with tab2:
     st.subheader("Phone Number Reputation Lookup")
     raw_phone = st.text_input("Enter phone number (demo format: +919000000001)")
-    scam_type =
+    scam_type = st.selectbox("Report category (if reporting)", ["Fake KYC / Bank", "UPI Fraud", "Job Scam", "Spam"])
+
+    col1, col2 = st.columns(2)
+    phone = normalize_phone(raw_phone)
+
+    if col1.button("Lookup Number", type="primary") and phone:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT report_count, scam_type FROM phone_reports WHERE phone = ?", (phone,))
+        row = cur.fetchone()
+        conn.close()
+
+        if row is None:
+            st.info(f"`{phone}` — No scam reports in DB (new/unknown number; stay cautious).")
+        else:
+            count, category = row
+            if count >= 20:
+                st.error(f"`{phone}` — High Risk ({count} reports, {category})")
+            else:
+                st.warning(f"`{phone}` — Caution ({count} reports, {category})")
+
+    if col2.button("Report as Scam") and phone:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO phone_reports (phone, report_count, scam_type)
+            VALUES (?, 1, ?)
+            ON CONFLICT(phone) DO UPDATE SET
+                report_count = phone_reports.report_count + 1,
+                scam_type = excluded.scam_type
+        """, (phone, scam_type))
+        conn.commit()
+        conn.close()
+        st.success(f"`{phone}` report count updated!")
+
+with tab3:
+    st.subheader("Live Check History & Reports")
+    conn = sqlite3.connect(DB_PATH)
+    hist_df = pd.read_sql_query(
+        "SELECT timestamp, message_preview, risk_score, risk_level, signals FROM check_history ORDER BY id DESC",
+        conn,
+    )
+    phone_df = pd.read_sql_query(
+        "SELECT phone, report_count, scam_type FROM phone_reports ORDER BY report_count DESC",
+        conn,
+    )
+    conn.close()
+
+    if not hist_df.empty:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Total Messages Checked", len(hist_df))
+        c2.metric("High Risk Detected", int((hist_df["risk_level"] == "High Risk").sum()))
+        c3.metric("Safe Messages", int((hist_df["risk_level"] == "Safe").sum()))
+
+        st.write("**Risk Level Breakdown**")
+        st.bar_chart(hist_df["risk_level"].value_counts())
+
+        st.write("**Recent Message Checks**")
