@@ -229,24 +229,3 @@ with tab2:
 
 with tab3:
     st.subheader("Live Check History & Reports")
-    conn = sqlite3.connect(DB_PATH)
-    hist_df = pd.read_sql_query(
-        "SELECT timestamp, message_preview, risk_score, risk_level, signals FROM check_history ORDER BY id DESC",
-        conn,
-    )
-    phone_df = pd.read_sql_query(
-        "SELECT phone, report_count, scam_type FROM phone_reports ORDER BY report_count DESC",
-        conn,
-    )
-    conn.close()
-
-    if not hist_df.empty:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Total Messages Checked", len(hist_df))
-        c2.metric("High Risk Detected", int((hist_df["risk_level"] == "High Risk").sum()))
-        c3.metric("Safe Messages", int((hist_df["risk_level"] == "Safe").sum()))
-
-        st.write("**Risk Level Breakdown**")
-        st.bar_chart(hist_df["risk_level"].value_counts())
-
-        st.write("**Recent Message Checks**")
