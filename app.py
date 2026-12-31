@@ -2,9 +2,14 @@ import os
 import re
 import sqlite3
 import joblib
+import pandas as pd
 import streamlit as st
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
 
 MODEL_PATH = os.path.join("models", "scam_text_model.pkl")
+DATA_PATH = os.path.join("data", "spam.csv")
 DB_PATH = "scam_shield.db"
 
 st.set_page_config(page_title="Scam Shield AI", page_icon="🛡️", layout="centered")
@@ -22,7 +27,6 @@ def init_db():
             scam_type TEXT DEFAULT 'User Reported'
         )
     """)
-    # Seed a few synthetic demo entries (no real PII)
     demo_rows = [
         ("+919000000001", 45, "Fake KYC / Bank"),
         ("+919000000002", 3, "Promotional Spam"),
@@ -47,7 +51,7 @@ def rule_risk_score(text: str) -> tuple[float, list[str]]:
     reasons = []
     score = 0.0
 
-    keywords = ["otp", "kyc", "urgent", "blocked", "verify", "lottery", "prize", "click", "refund"]
+    keywords = ["otp", "kyc", "urgent", "blocked", "verify", "lottery", "prize", "click", "refund", "amount", "bank"]
     hits = [k for k in keywords if k in lower]
     if hits:
         score += min(0.5, 0.15 * len(hits))
@@ -65,14 +69,45 @@ def rule_risk_score(text: str) -> tuple[float, list[str]]:
 
 
 @st.cache_resource
-def load_model():
-    if not os.path.exists(MODEL_PATH):
-        return None
-    return joblib.load(MODEL_PATH)
+def load_or_train_model():
+    # 1. If pre-trained model exists, load it
+    if os.path.exists(MODEL_PATH):
+        return joblib.load(MODEL_PATH)
+
+    # 2. If data/spam.csv exists, train automatically
+    if os.path.exists(DATA_PATH):
+        df = pd.read_csv(DATA_PATH, encoding="latin-1")[["v1", "v2"]].dropna()
+        df.columns = ["label", "text"]
+        df["target"] = df["label"].map({"ham": 0, "spam": 1})
+    else:
+        # 3. Built-in fallback sample data so the app ALWAYS works immediately
+        samples = [
+            ("Congratulations! You won a free prize. Click here to claim urgent", 1),
+            ("Your bank account is blocked. Share OTP to update KYC immediately", 1),
+            ("Win lottery cash reward now call this number", 1),
+            ("URGENT refund pending verify your UPI link http://bit.ly/fake", 1),
+            ("Free gift voucher click the link now", 1),
+            ("Hey are we meeting for lunch today?", 0),
+            ("Can you send me the project notes before 5pm?", 0),
+            ("I will call you back in 10 minutes", 0),
+            ("Hi mom reached home safely", 0),
+            ("Okay sounds good see you tomorrow", 0),
+        ]
+        df = pd.DataFrame(samples, columns=["text", "target"])
+
+    pipeline = Pipeline([
+        ("tfidf", TfidfVectorizer(lowercase=True, stop_words="english", ngram_range=(1, 2))),
+        ("clf", LogisticRegression(max_iter=1000)),
+    ])
+    pipeline.fit(df["text"], df["target"])
+
+    os.makedirs("models", exist_ok=True)
+    joblib.dump(pipeline, MODEL_PATH)
+    return pipeline
 
 
 init_db()
-model = load_model()
+model = load_or_train_model()
 
 tab1, tab2 = st.tabs(["📩 Check Message", "📞 Check Phone Number"])
 
@@ -81,8 +116,6 @@ with tab1:
     if st.button("Analyze Message", type="primary"):
         if not msg.strip():
             st.warning("Konjam text paste pannunga.")
-        elif model is None:
-            st.error("`models/scam_text_model.pkl` kidaikkala. First `python train_model.py` run pannunga.")
         else:
             ml_prob = float(model.predict_proba([msg])[0][1])
             rule_prob, reasons = rule_risk_score(msg)
