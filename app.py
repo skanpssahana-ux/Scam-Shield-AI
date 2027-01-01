@@ -229,3 +229,40 @@ with tab2:
 
 with tab3:
     st.subheader("Live Check History & Reports")
+    conn = sqlite3.connect(DB_PATH)
+    hist_df = pd.read_sql_query(
+        "SELECT timestamp, message_preview, risk_score, risk_level, signals FROM check_history ORDER BY id DESC",
+        conn,
+    )
+    phone_df = pd.read_sql_query(
+        "SELECT phone, report_count, scam_type FROM phone_reports ORDER BY report_count DESC",
+        conn,
+    )
+    conn.close()
+
+    if not hist_df.empty:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Total Messages Checked", len(hist_df))
+        c2.metric("High Risk Detected", int((hist_df["risk_level"] == "High Risk").sum()))
+        c3.metric("Safe Messages", int((hist_df["risk_level"] == "Safe").sum()))
+
+        st.write("**Risk Level Breakdown**")
+        st.bar_chart(hist_df["risk_level"].value_counts())
+
+        st.write("**Recent Message Checks**")
+        st.dataframe(hist_df, width="stretch")
+
+        csv_data = hist_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Download Check History (CSV)",
+            data=csv_data,
+            file_name="scam_shield_history.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("No messages analyzed yet. Go to **Check Message** tab and analyze a message to see live charts here!")
+
+    st.write("**Reported Phone Numbers Database**")
+    st.dataframe(phone_df, width="stretch")
+    if not phone_df.empty:
+        st.bar_chart(phone_df.groupby("scam_type")["report_count"].sum())
